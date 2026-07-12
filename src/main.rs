@@ -1,15 +1,9 @@
 #![allow(unused_variables)]
 use anyhow::Result;
-use chromiumoxide::cdp::browser_protocol::network::StreamResourceContentParamsBuilder;
-use chromiumoxide::cdp::browser_protocol::target::CreateTargetParams;
-use chromiumoxide::handler;
-use futures::stream::Once;
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::Client;
 use reqwest::header::{HeaderMap, REFERER};
 use serde::Deserialize;
-use serde_json::Value;
-use std::str::Bytes;
 use std::{env ,error::Error};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -22,25 +16,20 @@ use std::fmt;
 use std::fs;
 
 //浏览器
-use chromiumoxide::browser::{self, Browser, BrowserConfig, BrowserConfigBuilder};
+use chromiumoxide::browser::{Browser, BrowserConfig, BrowserConfigBuilder};
 use futures::StreamExt;
 use chromiumoxide::Handler;
 use tokio::time::{sleep,Duration,timeout};
 
 
 //下载器相关
-use tokio::io::copy;
-use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::Semaphore;
 use std::sync::Arc;
-use tokio::task::JoinHandle;
 
 //注册表相关
 use std::os::windows::process::CommandExt; // 为了隐藏 PowerShell 窗口
-use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 
 //
@@ -108,8 +97,6 @@ impl fmt::Display for ErrorLog {
 }
 
 async fn kill_self_processes() {
-    // 关键修改：只匹配命名的“前缀”，这样无论后面随机数是多少，都能抓出来
-    // 注意：这里要跟你在 main 里面生成的文件夹前缀保持一致
     let target_prefix = "manga_downloader_profile_";
 
     println!("正在扫描并清理后台僵尸进程...");
@@ -117,32 +104,35 @@ async fn kill_self_processes() {
     let ps_script = format!(
         r#"
         $target = '*{}*'
-        $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | 
-                 Where-Object {{ 
-                    ($_.Name -eq 'msedge.exe' -or $_.Name -eq 'chrome.exe') -and 
-                    $_.CommandLine -like $target 
-                 }}
-        
+        $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+                 Where-Object {{
+                    ($_.Name -eq 'msedge.exe' -or $_.Name -eq 'chrome.exe') -and
+                    $_.CommandLine -match $target
+                }}
+
         if ($procs) {{
-            $count = $procs.Count
-            $procs | ForEach-Object {{ 
+            $procs | ForEach-Object {{
                 Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
             }}
+            Write-Output "已清理 $($procs.Count) 个僵尸进程"
         }} else {{
-            Write-Output "未发现相关的僵尸进程。"
+            Write-Output "No zombie processes found"
         }}
     "#,
         target_prefix
     );
 
     let output = Command::new("powershell")
-        .args(&["-NoProfile", "-Command", &ps_script])
+        .args(["-NoProfile", "-Command", &ps_script])
         .creation_flags(0x08000000)
         .output();
 
     match output {
         Ok(o) => {
             let stdout = String::from_utf8_lossy(&o.stdout);
+            if !stdout.is_empty() {
+                println!("{}", stdout);
+            }
         }
         Err(e) => println!("无法执行清理脚本: {}", e),
     }
@@ -151,19 +141,27 @@ async fn kill_self_processes() {
 async fn clean_old_profiles() {
     let temp_dir = env::temp_dir();
 
-    // 读取 temp 目录下的所有内容
     if let Ok(entries) = fs::read_dir(temp_dir) {
         for entry in entries.filter_map(Result::ok) {
             let path = entry.path();
-            // 检查是不是我们的文件夹
             if path.is_dir() {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     if name.starts_with("manga_downloader_profile_") {
-                        // 尝试删除，失败了就忽略，绝不卡死程序
-                        if let Err(_) = fs::remove_dir_all(&path) {
-                            // 默默忽略，或者打印个 debug 信息
-                        } else {
-                            println!("已清理过期缓存: {}", name);
+                        // 尝试删除，失败时重试3次
+                        for retry in 1..=3 {
+                            match fs::remove_dir_all(&path) {
+                                Ok(_) => {
+                                    println!("已清理过期缓存: {}", name);
+                                    break;
+                                }
+                                Err(e) => {
+                                    if retry == 3 {
+                                        println!("无法清理 {}: {}", name, e);
+                                    } else {
+                                        sleep(Duration::from_millis(200)).await;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -178,21 +176,17 @@ fn get_browser_path_from_registry() -> Option<PathBuf> {
     // 1. 查找 Chrome (App Paths)
     if let Ok(key) =
         hklm.open_subkey("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe")
-    {
-        if let Ok(path_str) = key.get_value::<String, _>("") {
+        && let Ok(path_str) = key.get_value::<String, _>("") {
             // 获取默认值
             return Some(PathBuf::from(path_str));
         }
-    }
 
     // 2. 查找 Edge (App Paths)
     if let Ok(key) =
         hklm.open_subkey("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\msedge.exe")
-    {
-        if let Ok(path_str) = key.get_value::<String, _>("") {
+        && let Ok(path_str) = key.get_value::<String, _>("") {
             return Some(PathBuf::from(path_str));
         }
-    }
 
     // 3. 备用方案：查找卸载注册表 (有时候 App Paths 不准)
     let uninstall_keys = [
@@ -201,8 +195,8 @@ fn get_browser_path_from_registry() -> Option<PathBuf> {
     ];
 
     for key_path in uninstall_keys {
-        if let Ok(key) = hklm.open_subkey(key_path) {
-            if let Ok(raw_cmd) = key.get_value::<String, _>("") {
+        if let Ok(key) = hklm.open_subkey(key_path)
+            && let Ok(raw_cmd) = key.get_value::<String, _>("") {
                 // 1. 去除引号
                 let mut cmd = raw_cmd.replace("\"", "");
 
@@ -216,16 +210,15 @@ fn get_browser_path_from_registry() -> Option<PathBuf> {
                     return Some(path);
                 }
             }
-        }
     }
     None
 }
 
 async fn search(client: Client, base_website: &str) -> Result<Response, Box<dyn Error>> {
-    print!("输入关键词：\n");
+    println!("输入关键词：");
     let _ = io::stdout().flush();
     let key_word: String = read!();
-    let base_url = format!("{}/api/kb/web/searchci/comics", &base_website);
+    let base_url = format!("{}/api/kb/web/searchci/comics", base_website);
     let params = [
         ("offset", "0"),
         ("platform", "2"),
@@ -255,18 +248,20 @@ async fn search(client: Client, base_website: &str) -> Result<Response, Box<dyn 
 }
 
 
-async fn get_browser(client: Client) -> Result<(Browser,Handler), Box<dyn Error>> {
-    
-    let timestamp = 20260311u128;
-    let unique_profile_name = format!("manga_downloader_profile_{}", timestamp);
+async fn get_browser(client: Client) -> Result<(Browser, Handler), Box<dyn Error>> {
+    // ✅ 用进程ID + 纳秒时间戳，确保绝对唯一
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let unique_profile_name = format!("manga_downloader_profile_{}_{}", pid, nanos);
     let user_data_path = env::temp_dir().join(&unique_profile_name);
 
-
-    let builder:BrowserConfigBuilder = BrowserConfig::builder();
+    let builder: BrowserConfigBuilder = BrowserConfig::builder();
     let path = get_browser_path_from_registry().unwrap();
-    println!("成功找到浏览器路径:{:?}",path);
+    println!("成功找到浏览器路径:{:?}", path);
     println!("正在打开浏览器.......");
-
 
     let options = builder
         .user_data_dir(user_data_path)
@@ -278,25 +273,23 @@ async fn get_browser(client: Client) -> Result<(Browser,Handler), Box<dyn Error>
             "--disable-setuid-sandbox",
             "--disable-gpu",
             "--disable-software-rasterizer",
-            "--disable-extensions",       // 禁用扩展
-            "--disable-infobars",         // 禁用顶部提示条
-            "--no-first-run",             // 禁止首次运行向导
-            "--no-default-browser-check", // 禁止询问是否设为默认浏览器
-            "--disable-infobars",         // 禁止顶部提示条
-            "--disable-extensions",       // 禁用扩展，提高速度
-            "--password-store=basic",     // 禁用系统密码弹窗 
+            "--disable-extensions",
+            "--disable-infobars",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-infobars",
+            "--disable-extensions",
+            "--password-store=basic",
             "--disable-dev-shm-usage",
             "about:blank",
-            ])
+        ])
         .build()?;
 
+    let (browser, handler) = Browser::launch(options).await?;
+    println!("成功打开浏览器！");
+    println!("\n\n\n");
 
-        
-       let (browser,mut handler) = Browser::launch(options).await?;
-       println!("成功打开浏览器！");
-       println!("\n\n\n"); 
-
-    Ok((browser,handler))   
+    Ok((browser, handler))
 }
 
 
@@ -320,16 +313,43 @@ async fn get_browser(client: Client) -> Result<(Browser,Handler), Box<dyn Error>
 #[tokio::main]
 async fn main() {
     // 真正的逻辑放在 run() 里，main 只负责捕获错误
-    if let Err(e) = run().await {
+    let result = run().await;
+
+    // 无论成功还是失败，都执行强制清理
+    println!("\n正在清理浏览器残留...");
+    force_cleanup().await;
+
+    if let Err(e) = result {
         eprintln!("\n==============================");
         eprintln!("程序发生严重错误，已停止运行：");
         eprintln!("{}", e);
         eprintln!("==============================");
     }
 
-    sleep(Duration::from_secs(180)).await;
     println!("\n按回车键退出...");
     let _ = std::io::stdin().read_line(&mut String::new());
+}
+
+/// 强制清理所有残留（不依赖动态变量）
+async fn force_cleanup() {
+    // 杀进程
+    kill_self_processes().await;
+
+    // 删所有 manga_downloader_profile_ 开头的文件夹
+    let temp_dir = env::temp_dir();
+    if let Ok(entries) = fs::read_dir(temp_dir) {
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with("manga_downloader_profile_") {
+                        let _ = fs::remove_dir_all(&path);
+                        println!("🧹 已清理: {}", name);
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
@@ -342,7 +362,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     //初始化数据
     let mut download_chapters: Vec<Chapter> = Vec::new();
     let base_website = "https://ios.copymanga.club";
-    let mut error_logs:Vec<ErrorLog> = Vec::new(); 
+    let error_logs:Vec<ErrorLog> = Vec::new(); 
 
     //初始化client
     let mut headers = HeaderMap::new();
@@ -363,7 +383,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     //初始化结束
 
 
-    let resp_json:Response = search(client.clone(), &base_website).await.expect("搜索函数运行失败");
+    let resp_json:Response = search(client.clone(), base_website).await.expect("搜索函数运行失败");
     //dbg!(&resp_json);
     let choice: i32 = read!();
     println!("请稍后...");
@@ -372,7 +392,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let title = selected_item.name.clone();
     let path_word = selected_item.path_word.clone();
 
-    let url: String = format!("{}/comic/{}", &base_website, &path_word);
+    let url: String = format!("{}/comic/{}", base_website, path_word);
 
     //启动浏览器
 
@@ -475,7 +495,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             ..Default::default()
         });
     }
-    page.close();
+    page.close().await;
 
     //解析章节页面的初始化
     let mut one_tab_count :usize  = 0;
@@ -606,10 +626,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     }
 
-    chapter_tab.close();
+    chapter_tab.close().await;
     browser.close().await?;
+    println!("⏳ 等待浏览器完全退出...");
+    sleep(Duration::from_secs(2)).await;  // 给浏览器进程释放文件锁的时间
 
-    clean_old_profiles();
+    //清理profile目录
+    clean_old_profiles().await;
 
     new_download(download_chapters, title, client.clone()).await;
 
@@ -652,7 +675,7 @@ async fn download(
         for (index, page_url) in chapter.pages_url.iter().enumerate() {
             let client_clone = client.clone();
             let chapter_clone = chapter.clone();
-            let page_len_clone = chapter.pages_url.len().clone();
+            let page_len_clone = chapter.pages_url.len();
             let title_clone = title.clone();
             let page_url_clone = page_url.clone();
             let pb_clone = pb.clone();                                
@@ -683,7 +706,7 @@ async fn download(
                     .await;
 
                     match response {
-                        Ok(mut res) => {
+                        Ok(res) => {
                             let mut bytes = res.bytes_stream();
 
                         //流下载    
@@ -773,7 +796,7 @@ async fn new_download(
         for (index, page_url) in chapter.pages_url.iter().enumerate() {
             let client_clone = client.clone();
             let chapter_clone = chapter.clone();
-            let page_len_clone = chapter.pages_url.len().clone();
+            let page_len_clone = chapter.pages_url.len();
             let title_clone = title.clone();
             let page_url_clone = page_url.clone();
             let pb_clone = pb.clone();                                
@@ -794,7 +817,7 @@ async fn new_download(
 
 
                 //在开始下载前创建相应图片文件
-                let timeout_result = timeout(limit, async {             
+                timeout(limit, async {             
                         
                     let mut isErr :bool = false;
                     loop{
