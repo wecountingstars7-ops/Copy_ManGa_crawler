@@ -368,9 +368,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let mut headers = HeaderMap::new();
     headers.insert(REFERER, base_website.parse().unwrap());
     let client = Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3")
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.3")
         .danger_accept_invalid_certs(true)
         .default_headers(headers)
+        .http2_adaptive_window(true)      // 需要传入 true
+        .pool_max_idle_per_host(20)       // 连接池大小
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(60))
         .build()?;
 
 
@@ -781,6 +785,7 @@ async fn new_download(
         .max(4)   // 最少 4 个并发
         .min(32); // 最多 32 个并发，防止触发反爬
 
+    println!("🚀 实际并发数: {}", concurrency);  // 添加这一行
     let once_max_dowload = Arc::new(Semaphore::new(concurrency));
 
     for chapter in chapters {
