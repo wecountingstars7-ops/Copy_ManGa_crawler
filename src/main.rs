@@ -508,7 +508,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         //超出20个章节就重开一个tab
         one_tab_count +=1;
         if one_tab_count >= 20 {
-            chapter_tab.close();
+            chapter_tab.close().await;
             one_tab_count =0;
             chapter_tab = browser.new_page(&chapter.url).await.expect("解析页面打开失败");
         }
@@ -517,8 +517,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
         chapter_tab.wait_for_navigation().await?;
 
         println!("正在解析：{}", chapter.title);
-
-
          
         let script = r#"(async () => {
             return await new Promise((resolve) => {
@@ -597,6 +595,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         chapter.len = chapter.pages_url.len(); 
         println!("{}.{}共{}页",chapter.number,chapter.title,chapter.len);
 
+
 // match Js_pages_url_response {
 //     Some(val) => {
 //         if let Some(json_str) = val.as_str() {
@@ -609,7 +608,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 //                 Err(e) => {
 //                     println!("解析JSON失败: {}，跳过本章", e);
 //                     // 记录错误日志...
-//                     continue; 
+//                     continue;
 //                 }
 //             }
 //         } else {
@@ -772,8 +771,17 @@ async fn new_download(
     title: String,
     client: Client,
 ) -> Result<(), Box<dyn Error>> {
-       //为多线程下载做准备，限制线程数量
-        let once_max_dowload = Arc::new(Semaphore::new(64));
+    use std::thread::available_parallelism;
+    let cpu_cores = available_parallelism()
+    .map(|n| n.get())
+    .unwrap_or(4); // 如果获取失败，默认使用 4
+
+    // 核心数 * 2，但设置上限和下限，避免过高或过低
+    let concurrency = (cpu_cores * 2)
+        .max(4)   // 最少 4 个并发
+        .min(32); // 最多 32 个并发，防止触发反爬
+
+    let once_max_dowload = Arc::new(Semaphore::new(concurrency));
 
     for chapter in chapters {
         let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
